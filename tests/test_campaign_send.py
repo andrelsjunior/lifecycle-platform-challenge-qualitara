@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from pipeline.campaign_send import BATCH_SIZE, execute_campaign_send
+from pipeline.campaign_send import BATCH_SIZE, CIRCUIT_BREAKER_THRESHOLD, execute_campaign_send
 
 
 # ---------------------------------------------------------------------------
@@ -201,3 +201,41 @@ def test_network_error_does_not_abort_remaining_batches(tmp_path: Path) -> None:
 
     assert result["total_failed"] == 100
     assert result["total_sent"] == 150
+
+
+# ---------------------------------------------------------------------------
+# Circuit breaker
+# ---------------------------------------------------------------------------
+
+def test_circuit_opens_after_threshold_hard_failures(tmp_path: Path) -> None:
+    # 9 batches; first CIRCUIT_BREAKER_THRESHOLD return 500 (seals),
+    # remaining batches must be skipped without calling the ESP.
+    n_batches = CIRCUIT_BREAKER_THRESHOLD + 4
+    responses = [_resp(500)] * CIRCUIT_BREAKER_THRESHOLD
+    esp = MagicMock()
+    esp.send_batch.side_effect = responses
+
+    result = execute_campaign_send(
+        "camp1", _audience(n_batches * BATCH_SIZE), esp, str(tmp_path / "sent.json")
+    )
+
+    assert esp.send_batch.call_count == CIRCUIT_BREAKER_THRESHOLD
+    assert result["total_sent"] == 0
+    assert result["total_failed"] == n_batches * BATCH_SIZE
+
+
+def test_circuit_resets_on_success(tmp_path: Path) -> None:
+    # 4 http_errors → success → 4 http_errors: consecutive count never reaches threshold.
+    # All 9 batches must be attempted; CB must not open.
+    n_seals = CIRCUIT_BREAKER_THRESHOLD - 1  # 4
+    sides = [_resp(500)] * n_seals + [_resp(200)] + [_resp(500)] * n_seals
+    esp = MagicMock()
+    esp.send_batch.side_effect = sides
+
+    result = execute_campaign_send(
+        "camp1", _audience(len(sides) * BATCH_SIZE), esp, str(tmp_path / "sent.json")
+    )
+
+    assert esp.send_batch.call_count == len(sides)
+    assert result["total_sent"] == BATCH_SIZE
+    assert result["total_failed"] == n_seals * 2 * BATCH_SIZE

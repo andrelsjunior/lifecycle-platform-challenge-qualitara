@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 BATCH_SIZE = 100
 MAX_RETRIES = 5
+CIRCUIT_BREAKER_THRESHOLD = 5
 
 
 def _persist_sent(sent_ids: set[str], path: Path) -> None:
@@ -124,11 +125,26 @@ def execute_campaign_send(
     total_failed = 0
 
     batches = [to_send[i : i + BATCH_SIZE] for i in range(0, len(to_send), BATCH_SIZE)]
+    consecutive_seals = 0
 
     for idx, batch in enumerate(batches):
+        if consecutive_seals >= CIRCUIT_BREAKER_THRESHOLD:
+            log.error(
+                "circuit_open_skip",
+                extra={
+                    "campaign_id": campaign_id,
+                    "batch_index": idx + 1,
+                    "total_batches": len(batches),
+                    "consecutive_seals": consecutive_seals,
+                },
+            )
+            total_failed += len(batch)
+            continue
+
         result = _send_batch_with_retry(esp_client, campaign_id, batch)
 
         if result["status"] == "sent":
+            consecutive_seals = 0
             sent_ids |= set(result["renter_ids"])
             _persist_sent(sent_ids, path)
             total_sent += len(batch)
@@ -142,6 +158,8 @@ def execute_campaign_send(
                 },
             )
         else:
+            if result["failure_type"] in ("http_error", "network_error"):
+                consecutive_seals += 1
             total_failed += len(batch)
             log.error(
                 "batch_failed",
@@ -150,6 +168,7 @@ def execute_campaign_send(
                     "batch_index": idx + 1,
                     "failure_type": result["failure_type"],
                     "status_code": result["status_code"],
+                    "consecutive_seals": consecutive_seals,
                     "renter_ids": result["renter_ids"],
                 },
             )
