@@ -5,19 +5,18 @@
 The audience query from Part 1 is extended with an `INNER JOIN` against the scoring table. Using `INNER JOIN` (rather than `LEFT JOIN`) means renters who have no score row are silently excluded — the conservative choice when data quality is uncertain.
 
 ```sql
-WITH params AS (
-  SELECT
-    CURRENT_DATE('UTC')  AS run_date,
-    CURRENT_TIMESTAMP()  AS run_ts,
-    0.3                  AS score_threshold   -- configurable at query time
-),
-search_counts AS ( ... ),  -- unchanged from Part 1
+-- DECLARE/SET evaluated once at script start — deterministic and enables
+-- BigQuery partition pruning on scored_at and event_timestamp.
+DECLARE run_ts          TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+DECLARE score_threshold FLOAT64   DEFAULT 0.3;  -- override per segment at call time
+
+WITH search_counts AS ( ... ),  -- unchanged from Part 1
 
 -- Filter scores to only today's run to ensure freshness
 latest_scores AS (
   SELECT renter_id, predicted_conversion_probability
   FROM ml_predictions.renter_send_scores
-  WHERE DATE(scored_at) = (SELECT run_date FROM params)
+  WHERE DATE(scored_at) = DATE(run_ts)
 )
 
 SELECT
@@ -26,22 +25,21 @@ SELECT
   rp.phone,
   rp.last_login,
   sc.search_count,
-  TIMESTAMP_DIFF(params.run_ts, rp.last_login, DAY) AS days_since_login
+  TIMESTAMP_DIFF(run_ts, rp.last_login, DAY) AS days_since_login
 FROM renter_profiles rp
-CROSS JOIN params
-INNER JOIN search_counts sc       ON sc.renter_id = rp.renter_id
-INNER JOIN latest_scores ls       ON ls.renter_id = rp.renter_id  -- excludes unscored renters
-LEFT  JOIN suppression_list sl    ON sl.renter_id = rp.renter_id
+INNER JOIN search_counts sc    ON sc.renter_id = rp.renter_id
+INNER JOIN latest_scores ls    ON ls.renter_id = rp.renter_id  -- excludes unscored renters
+LEFT  JOIN suppression_list sl ON sl.renter_id = rp.renter_id
 WHERE rp.subscription_status = 'churned'
-  AND rp.last_login < TIMESTAMP_SUB(params.run_ts, INTERVAL 30 DAY)
+  AND rp.last_login < TIMESTAMP_SUB(run_ts, INTERVAL 30 DAY)
   AND rp.phone IS NOT NULL AND rp.phone != ''
   AND rp.sms_consent = TRUE
-  AND (rp.dnd_until IS NULL OR rp.dnd_until < params.run_ts)
+  AND (rp.dnd_until IS NULL OR rp.dnd_until < run_ts)
   AND sl.renter_id IS NULL
-  AND ls.predicted_conversion_probability > params.score_threshold
+  AND ls.predicted_conversion_probability > score_threshold
 ```
 
-The `score_threshold` lives in the `params` CTE, making it easy to override at the DAG level without touching the SQL file.
+`score_threshold` is a script-level variable — the DAG can override it per segment by passing a `SET score_threshold = 0.5;` prefix before executing, no SQL file change needed.
 
 ---
 
