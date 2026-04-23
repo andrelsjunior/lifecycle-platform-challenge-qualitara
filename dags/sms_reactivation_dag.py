@@ -5,7 +5,7 @@ import os
 from datetime import datetime, timedelta
 
 from airflow.decorators import dag, task
-from airflow.exceptions import AirflowSkipException
+from airflow.exceptions import AirflowFailException, AirflowSkipException
 from airflow.operators.python import get_current_context
 from airflow.providers.slack.operators.slack_webhook import SlackWebhookOperator
 
@@ -30,12 +30,12 @@ default_args = {
     start_date=datetime(2024, 1, 1),
     catchup=False,
     default_args=default_args,
+    dagrun_timeout=timedelta(hours=3),
     tags=["lifecycle", "sms"],
-    sla_miss_callback=lambda *args, **kwargs: log.error("sla_missed", extra={"dag": "sms_reactivation"}),
 )
 def sms_reactivation() -> None:
 
-    @task(sla=timedelta(hours=3))
+    @task
     def build_audience() -> str:
         """Runs the BQ audience query and writes results to a date-scoped staging table."""
         from google.cloud import bigquery
@@ -60,7 +60,7 @@ def sms_reactivation() -> None:
         log.info("audience_built", extra={"staging_table": staging_table, "row_count": row_count})
         return staging_table
 
-    @task(sla=timedelta(hours=3))
+    @task
     def validate_audience(staging_table: str) -> str:
         """Checks that the audience is non-empty and within expected size bounds."""
         from google.cloud import bigquery
@@ -77,7 +77,7 @@ def sms_reactivation() -> None:
                 "audience_anomaly",
                 extra={"row_count": row_count, "max_audience_size": MAX_AUDIENCE_SIZE},
             )
-            raise AirflowSkipException(
+            raise AirflowFailException(
                 f"Audience size {row_count} exceeds threshold {MAX_AUDIENCE_SIZE} — "
                 "manual review required before sending."
             )
@@ -85,7 +85,7 @@ def sms_reactivation() -> None:
         log.info("audience_valid", extra={"staging_table": staging_table, "row_count": row_count})
         return staging_table
 
-    @task(sla=timedelta(hours=3))
+    @task
     def send_campaign(staging_table: str) -> dict:
         """Reads the validated audience from BQ and dispatches SMS batches via the ESP."""
         from google.cloud import bigquery
@@ -111,7 +111,7 @@ def sms_reactivation() -> None:
         log.info("campaign_dispatched", extra={"campaign_id": campaign_id, **metrics})
         return metrics
 
-    @task(sla=timedelta(hours=3))
+    @task
     def notify(metrics: dict) -> None:
         """Sends a Slack summary of the send results."""
         context = get_current_context()
