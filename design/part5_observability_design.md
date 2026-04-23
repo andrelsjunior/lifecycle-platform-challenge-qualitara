@@ -51,17 +51,24 @@ For manual re-triggers intended as genuine resends (e.g., after a confirmed ESP 
 
 ## 3. Circuit Breaker and Recovery When the ESP Goes Down Mid-Send
 
-**Failure detection:**
-Each batch is wrapped in a `try/except` and its result classified by failure type (`http_error`, `network_error`, `429_exhausted`). The caller (`execute_campaign_send`) tracks consecutive non-429 failures — errors that suggest the ESP is unavailable rather than simply rate-limiting.
+**Implemented in `pipeline/campaign_send.py` as an in-memory circuit breaker.**
 
-**Circuit breaker logic:**
-After 5 consecutive hard failures (any `failure_type` other than `429_exhausted`), `execute_campaign_send` raises a `RuntimeError("ESP circuit open — aborting run after N consecutive failures")`. This bubbles up to the Airflow task, which marks it as failed. Airflow then retries the task up to 2 times (per `default_args`), with a 5-minute wait between attempts. Each retry starts a fresh run of `execute_campaign_send`, which reads the updated `sent_log_path` and resumes from the last successfully-persisted batch.
+**Seal semantics (what counts toward the circuit):**
+Each batch result is classified by failure type. Only `http_error` and `network_error` are treated as seals — ambiguous outcomes where it is unknown whether the ESP received and processed the request. `429_exhausted` does NOT seal: the ESP explicitly rejected every attempt, so we know the request was not processed. A successful 200 resets the consecutive seal counter to zero.
+
+| Outcome | Action | Seals circuit? |
+|---------|--------|----------------|
+| 200 OK | mark sent, persist log, reset counter | resets to 0 |
+| 429 | retry with exponential backoff (max 5) | no |
+| 429 exhausted | count as failed, move on | no |
+| 5xx / http error | count as failed, increment counter | yes |
+| network / connection error | count as failed, increment counter | yes |
+
+**Circuit breaker logic (`CIRCUIT_BREAKER_THRESHOLD = 5`):**
+When `consecutive_seals` reaches 5, remaining batches are skipped without calling the ESP. They are counted as `total_failed` and logged as `circuit_open_skip`. The function returns normally — it does not raise. This keeps at-most-once intact: we stop sending rather than risk ambiguous duplicate sends.
 
 **At-most-once recovery guarantee:**
-Because the sent log is written atomically after every successful batch, the recovery path on retry is precise: only unconfirmed batches are retried. Recipients in already-persisted batches are skipped. There is no risk of double-sending to confirmed recipients.
-
-**Half-open probe on recovery:**
-When the task retries after the 5-minute Airflow delay, `execute_campaign_send` sends the first pending batch as a probe. If it succeeds, the circuit resets and the run continues normally. If it fails again, the circuit opens after the same threshold and the task fails again — eventually exhausting Airflow retries and triggering an SLA miss alert.
+The sent log is written atomically after every successful batch. If the circuit opens mid-run, the next Airflow retry reads the log and skips all already-confirmed recipients. Only the unconfirmed remainder is attempted again — no duplicates.
 
 **Escalation:**
-If all 2 Airflow retries are exhausted, the DAG fails and the on-call team receives both the Airflow failure notification and the SLA-miss Datadog alert. The `total_sent` / `total_failed` XCom from the last attempt is preserved in Airflow logs, giving the team exact context on how many recipients were reached before the failure. The remaining audience can be re-sent by clearing the task in Airflow and re-triggering once the ESP recovers, relying on the dedup log to prevent double-sends.
+The `send_campaign` task returns the full metrics dict (including a high `total_failed` count) via XCom. The Slack notification surfaces it. If the on-call team determines the ESP was down and no sends were processed during the failed batches, they can clear the task in Airflow and re-trigger — the dedup log prevents double-sends to the recipients who did go through successfully.

@@ -5,6 +5,23 @@ Each would be a focused follow-up sprint.
 
 ---
 
+## Phone Number Validation (E.164 format)
+
+The current SQL filter (`phone IS NOT NULL AND phone != ''`) passes malformed numbers to the
+ESP — "+1 (555) 867-5309", "5558675309", "N/A" all clear it. The ESP will either reject the
+batch, silently discard those recipients, or attempt delivery to an unparseable string. For SMS,
+E.164 is the canonical format (`^\+[1-9]\d{1,14}$`) and should be a hard gate in the query:
+
+```sql
+AND REGEXP_CONTAINS(rp.phone, r'^\+[1-9]\d{1,14}$')
+```
+
+In practice, a separate normalisation step upstream (ETL or ingestion layer) that stores numbers
+in E.164 at write time is cleaner than filtering at query time — it surfaces the data quality
+problem at the source rather than silently shrinking the audience on every run.
+
+---
+
 ## BQ-Backed Dedup State (replaces file-based sent log)
 
 The current `sent_renters.json` approach breaks under worker migration, manual replays, and DAG
