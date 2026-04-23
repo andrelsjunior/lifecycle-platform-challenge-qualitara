@@ -50,3 +50,6 @@ sent_*.json
 airflow.db
 airflow.cfg
 logs/
+
+# Claude Code local settings
+.claude/
